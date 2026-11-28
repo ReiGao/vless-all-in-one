@@ -1,6 +1,6 @@
 #!/bin/bash 
 #═══════════════════════════════════════════════════════════════════════════════
-#  多协议代理一键部署脚本 v3.5.4 [服务端]
+#  多协议代理一键部署脚本 v3.5.5 [服务端]
 #  
 #  架构升级:
 #    • Xray 核心: 处理 TCP/TLS 协议 (VLESS/VMess/Trojan/SOCKS/SS2022)
@@ -23,7 +23,7 @@ if [[ -z "${BASH_VERSION:-}" || "${BASH_VERSINFO[0]:-0}" -lt 4 ]]; then
     exit 1
 fi
 
-readonly VERSION="3.5.4"
+readonly VERSION="3.5.5"
 readonly AUTHOR="ReiGao"
 readonly REPO_URL="https://github.com/ReiGao/vless-all-in-one"
 readonly SCRIPT_REPO="ReiGao/vless-all-in-one"
@@ -8044,6 +8044,202 @@ _reality_dest_key() {
     return 0
 }
 
+#═══════════════════════════════════════════════════════════════════════════════
+#  Xray 升级防护：兼容闸门 / 自检回滚 / 客户端补丁产物
+#═══════════════════════════════════════════════════════════════════════════════
+# 目标：可以放心用最新版内核。升级前先说清影响，升级后自检配置，
+#       出问题自动回滚，并且把客户端需要的兼容补丁即时生成好。
+
+# 客户端兼容性发生变化的起始主版本号（>= 该版本时 REALITY 服务端要求 MLKEM）
+readonly XRAY_CLIENT_BREAKING_MAJOR="26"
+
+# 点分版本号比较：$1 >= $2 返回 0
+_version_ge() {
+    local a="$1" b="$2" i x y
+    [[ -n "$a" && -n "$b" ]] || return 1
+    local IFS='.'
+    local -a A=($a) B=($b)
+    for ((i = 0; i < 3; i++)); do
+        x="${A[i]:-0}"; y="${B[i]:-0}"
+        [[ "$x" =~ ^[0-9]+$ ]] || x=0
+        [[ "$y" =~ ^[0-9]+$ ]] || y=0
+        (( x > y )) && return 0
+        (( x < y )) && return 1
+    done
+    return 0
+}
+
+# 是否已配置 REALITY 入站（vless / vless-xhttp）
+_has_reality_inbound() {
+    db_exists "xray" "vless" 2>/dev/null && return 0
+    db_exists "xray" "vless-xhttp" 2>/dev/null && return 0
+    return 1
+}
+
+# 升级前闸门：目标版本会改变 REALITY 客户端要求时，先说清楚再让用户决定
+# 返回 0=继续；1=取消。选择“装兼容版本”时通过 _XRAY_GATE_VERSION 返回替代版本。
+_XRAY_GATE_VERSION=""
+_xray_client_gate() {
+    local target="$1"
+    _XRAY_GATE_VERSION=""
+    _version_ge "$target" "$XRAY_CLIENT_BREAKING_MAJOR" || return 0
+    _has_reality_inbound || return 0
+    [[ -n "${VAIO_ALLOW_CLIENT_BREAKING:-}" ]] && return 0
+
+    local pin
+    pin=$(_xray_pin_get)
+    [[ -n "$pin" && "$pin" == "$target" ]] && return 0
+
+    _warn "目标内核 v${target}（>= v${XRAY_CLIENT_BREAKING_MAJOR}）：REALITY 服务端将要求客户端发送 X25519MLKEM768"
+    _warn "  受影响：mihomo 系（Clash Verge / ClashX Meta / FlClash）未开启 support-x25519mlkem768 的节点"
+    _warn "  不受影响：Surge / Shadowrocket / sing-box / Xray 客户端（新版默认携带）"
+    _info "升级后会自动生成客户端补丁：$CFG/clients/mihomo-reality.yaml、sub-store-patch.js"
+
+    if [[ ! -t 0 ]]; then
+        _err "非交互环境已取消本次升级（确认要继续请设置 VAIO_ALLOW_CLIENT_BREAKING=1）"
+        return 1
+    fi
+
+    echo ""
+    _item "1" "继续升级到 v${target}（最新内核 + 客户端补丁）"
+    _item "2" "改为安装 v${XRAY_PIN_RECOMMENDED}（新旧客户端都兼容）"
+    _item "3" "取消"
+    echo ""
+    local choice
+    read -rp "  请选择 [1/2/3]: " choice
+    case "${choice:-3}" in
+        1) return 0 ;;
+        2) _XRAY_GATE_VERSION="$XRAY_PIN_RECOMMENDED"; return 0 ;;
+        *) _info "已取消升级"; return 1 ;;
+    esac
+}
+
+# 升级前备份当前内核，保留最近 3 份
+_xray_backup_current_binary() {
+    local cur src
+    cur=$(_xray_installed_version)
+    [[ -n "$cur" ]] || return 0
+    src=$(command -v xray 2>/dev/null)
+    [[ -n "$src" && -f "$src" ]] || return 0
+    mkdir -p "$CFG/bin" 2>/dev/null || return 1
+    cp -f "$src" "$CFG/bin/xray-$cur.bak" 2>/dev/null || return 1
+    ls -1t "$CFG"/bin/xray-*.bak 2>/dev/null | tail -n +4 | while read -r old; do
+        rm -f "$old"
+    done
+    return 0
+}
+
+# 升级后自检：配置跑不通就回滚到上一个内核并重启服务
+_xray_verify_or_rollback() {
+    local cfg="$CFG/config.json" newest
+    [[ -f "$cfg" ]] || return 0
+    if xray -test -c "$cfg" >/dev/null 2>&1; then
+        _ok "新内核配置自检通过 (xray -test)"
+        return 0
+    fi
+    _err "新内核无法通过配置自检，开始回滚"
+    newest=$(ls -1t "$CFG"/bin/xray-*.bak 2>/dev/null | head -n1)
+    if [[ -n "$newest" ]]; then
+        local target
+        target=$(command -v xray 2>/dev/null || echo /usr/local/bin/xray)
+        install -m 755 "$newest" "$target" 2>/dev/null
+        _ok "已回滚到 $(basename "$newest" .bak)"
+        svc restart vless-reality 2>/dev/null || systemctl restart vless-reality 2>/dev/null || true
+        return 1
+    fi
+    _err "没有可用内核备份，请手动处理"
+    return 1
+}
+
+# 生成客户端兼容补丁产物
+_gen_client_artifacts() {
+    local dir="$CFG/clients"
+    mkdir -p "$dir" 2>/dev/null || return 1
+    local yaml="$dir/mihomo-reality.yaml"
+    local js="$dir/sub-store-patch.js"
+    local count=0 proto ip port uuid pbk sid sni path name net
+
+    {
+        echo "# 由 vless-server.sh 自动生成 —— REALITY 节点的 mihomo 配置片段"
+        echo "# 生成时间: $(date '+%F %T')    服务端内核: $(_xray_installed_version)"
+        echo "# 用法: 复制到 Clash Verge / ClashX Meta 配置的 proxies: 之下"
+        echo "# support-x25519mlkem768 用于兼容 Xray >= $XRAY_CLIENT_BREAKING_MAJOR 的 REALITY 服务端"
+        echo ""
+        echo "proxies:"
+    } >"$yaml"
+
+    for proto in $(jq -r '.xray // {} | keys[]' "$DB_FILE" 2>/dev/null); do
+        case "$proto" in
+            vless|vless-xhttp) ;;
+            *) continue ;;
+        esac
+        uuid=$(db_get_field "xray" "$proto" "uuid")
+        pbk=$(db_get_field "xray" "$proto" "public_key")
+        [[ -n "$uuid" && -n "$pbk" ]] || continue
+        sid=$(db_get_field "xray" "$proto" "short_id")
+        sni=$(db_get_field "xray" "$proto" "sni")
+        port=$(db_get_field "xray" "$proto" "port")
+        path=$(db_get_field "xray" "$proto" "path")
+
+        if [[ "$proto" == "vless-xhttp" ]]; then net="xhttp"; else net="tcp"; fi
+
+        for ip in $(db_get_field "xray" "$proto" "ipv4") $(db_get_field "xray" "$proto" "ipv6"); do
+            ip="${ip#[}"; ip="${ip%]}"
+            [[ -n "$ip" ]] || continue
+            name="REALITY-${proto}-${ip//[.:]/_}"
+            {
+                echo "  - name: \"$name\""
+                echo "    type: vless"
+                echo "    server: \"$ip\""
+                echo "    port: $port"
+                echo "    uuid: \"$uuid\""
+                echo "    network: $net"
+                if [[ "$net" == "xhttp" ]]; then
+                    echo "    xhttp-opts:"
+                    echo "      path: \"${path:-/}\""
+                    echo "      mode: auto"
+                fi
+                echo "    tls: true"
+                echo "    udp: true"
+                echo "    flow: xtls-rprx-vision"
+                echo "    servername: \"$sni\""
+                echo "    client-fingerprint: chrome"
+                echo "    reality-opts:"
+                echo "      public-key: \"$pbk\""
+                echo "      short-id: \"$sid\""
+                echo "      support-x25519mlkem768: true"
+            } >>"$yaml"
+            ((count++))
+        done
+    done
+
+    if (( count == 0 )); then
+        echo "# 未发现 REALITY 节点（vless / vless-xhttp）" >>"$yaml"
+    fi
+
+    cat >"$js" <<'VAIO_SUBSTORE_EOF'
+// Sub-Store「脚本操作」：给 REALITY 节点补 support-x25519mlkem768
+// 适用：Xray >= 26 的 REALITY 服务端（强制客户端发送 X25519MLKEM768）
+// 用法：Sub-Store → 订阅/文件 → 脚本操作 → 模式「脚本」→ 粘贴本文件内容
+// 兼容 Xray <= 25.3 的老服务端？把老节点名字写进 EXCLUDE。
+var EXCLUDE = [];
+
+function operator(proxies, targetPlatform, context) {
+  return (proxies || []).map(function (p) {
+    var ro = p && p['reality-opts'];
+    if (!ro || !ro['public-key']) return p;
+    if (EXCLUDE.indexOf(p.name) !== -1) return p;
+    if (ro['support-x25519mlkem768'] !== true) ro['support-x25519mlkem768'] = true;
+    return p;
+  });
+}
+VAIO_SUBSTORE_EOF
+
+    _info "客户端补丁已生成: ${yaml}（${count} 个节点）"
+    _info "Sub-Store 脚本: $js"
+    return 0
+}
+
 # 安装/升级内核后打印 REALITY 客户端兼容性提示，并落盘一份说明
 _reality_client_notice() {
     local ver note
@@ -8074,6 +8270,11 @@ _reality_client_notice() {
     else
         rm -f "$note" 2>/dev/null
     fi
+
+    # 有 REALITY 入站就顺手刷新客户端补丁产物
+    if _has_reality_inbound; then
+        _gen_client_artifacts >/dev/null 2>&1 || true
+    fi
     return 0
 }
 
@@ -8095,6 +8296,24 @@ install_xray() {
         fi
     fi
 
+    # 解析目标版本（命中 _get_latest_version 的缓存，不会额外打 API）
+    if [[ -z "$version_override" ]]; then
+        if [[ "$channel" == "prerelease" || "$channel" == "test" || "$channel" == "beta" ]]; then
+            version_override=$(_get_latest_prerelease_version "XTLS/Xray-core" "true")
+        else
+            version_override=$(_get_latest_version "XTLS/Xray-core" "true")
+        fi
+    fi
+
+    # 客户端兼容闸门：目标版本会改变 REALITY 客户端要求时，先讲清楚再决定
+    if ! _xray_client_gate "$version_override"; then
+        return 1
+    fi
+    [[ -n "$_XRAY_GATE_VERSION" ]] && version_override="$_XRAY_GATE_VERSION"
+
+    # 升级前备份当前内核，供自检失败时回滚
+    _xray_backup_current_binary
+
     # Alpine 需要安装 gcompat 兼容层来运行 glibc 编译的二进制
     if [[ "$DISTRO" == "alpine" ]]; then
         apk add --no-cache gcompat libc6-compat &>/dev/null
@@ -8104,7 +8323,12 @@ install_xray() {
         'unzip -oq "$tmp/pkg" -d "$tmp/" && install -m 755 "$tmp/xray" /usr/local/bin/xray && mkdir -p /usr/local/share/xray && cp "$tmp"/*.dat /usr/local/share/xray/ 2>/dev/null; fix_selinux_context' \
         "$channel" "$force" "$version_override" || return 1
 
+    # 升级后自检：配置跑不通就回滚
+    _xray_verify_or_rollback || return 1
+
+    # 兼容性提示 + 客户端补丁产物
     _reality_client_notice
+    _gen_client_artifacts
     return 0
 }
 
@@ -9092,6 +9316,7 @@ update_xray_pin_menu() {
         _item "1" "锁定到 v${XRAY_PIN_RECOMMENDED} (双向兼容，推荐)"
         _item "2" "锁定到指定版本"
         _item "3" "解除锁定 (恢复安装最新版)"
+        _item "4" "重新生成客户端兼容补丁"
         _item "0" "返回"
         _line
         read -rp "  请选择: " choice
@@ -9110,6 +9335,14 @@ update_xray_pin_menu() {
                 ;;
             3)
                 _xray_pin_clear
+                _pause
+                ;;
+            4)
+                if _has_reality_inbound; then
+                    _gen_client_artifacts
+                else
+                    _info "当前没有 REALITY 入站（vless / vless-xhttp），无需生成"
+                fi
                 _pause
                 ;;
             0) break ;;

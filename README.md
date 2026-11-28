@@ -1,6 +1,6 @@
 # vless-all-in-one
 
-[![Version](https://img.shields.io/badge/version-v3.5.4-blue)](https://github.com/ReiGao/vless-all-in-one/commits/main)
+[![Version](https://img.shields.io/badge/version-v3.5.5-blue)](https://github.com/ReiGao/vless-all-in-one/commits/main)
 [![Platform](https://img.shields.io/badge/platform-Debian%20%7C%20Ubuntu%20%7C%20CentOS%20%7C%20Alpine-lightgrey)](#系统要求)
 
 多协议代理服务端一键部署与管理脚本。菜单式操作，支持 15 种协议共存、多用户管理、流量统计、订阅服务、回落分流，协议实现版本安装时自动从各官方渠道获取最新版。
@@ -93,6 +93,50 @@ Xray **≥ 26** 的 REALITY 服务端会在握手阶段检查 ClientHello 是否
 安装/升级内核后，脚本会在终端提示兼容性说明，并写出
 `/etc/vless-reality/reality-client-compat.txt`，可直接发给客户端用户。
 
+## 用最新版内核也不出事：升级防护（v3.5.5）
+
+脚本默认仍然安装**官方最新版**内核。为了避免“一次升级把客户端全打掉”，
+升级链路加了三道防护：先讲影响、再自检、出事能回滚。
+
+### 1. 升级前闸门
+
+目标版本 >= v26 且本机存在 REALITY 入站时，先停下来问：
+
+```text
+WARN: 目标内核 v26.3.27（>= v26）：REALITY 服务端将要求客户端发送 X25519MLKEM768
+WARN:   受影响：mihomo 系（Clash Verge / ClashX Meta / FlClash）未开启 support-x25519mlkem768 的节点
+WARN:   不受影响：Surge / Shadowrocket / sing-box / Xray 客户端（新版默认携带）
+
+  1) 继续升级到 v26.3.27（最新内核 + 客户端补丁）
+  2) 改为安装 v25.6.8（新旧客户端都兼容）
+  3) 取消
+```
+
+选 2 会当场把内核换成兼容版本；非交互环境（cron / 自动化）默认**取消**，
+避免静默打挂。确实要在自动化里继续，显式带上：
+
+```bash
+VAIO_ALLOW_CLIENT_BREAKING=1 bash vless-server.sh
+```
+
+### 2. 升级后自检 + 自动回滚
+
+- 升级前把当前内核备份到 `/etc/vless-reality/bin/xray-<版本>.bak`（保留最近 3 份）
+- 升级后执行 `xray -test -c /etc/vless-reality/config.json`
+- 校验失败 → 自动恢复备份内核 + 重启 `vless-reality`，并明确报错
+
+### 3. 客户端补丁自动生成
+
+只要本机有 REALITY 入站，安装/升级/生成配置时会自动刷新：
+
+| 文件 | 用途 |
+|---|---|
+| `/etc/vless-reality/clients/mihomo-reality.yaml` | 现成的 mihomo `proxies:` 片段，已带 `support-x25519mlkem768: true`，可直接粘进 Clash Verge |
+| `/etc/vless-reality/clients/sub-store-patch.js` | Sub-Store「脚本操作」代码，给订阅里的 REALITY 节点自动补字段 |
+| `/etc/vless-reality/reality-client-compat.txt` | 给人看的说明，可直接发给客户端用户 |
+
+菜单 `2 核心版本管理 → 5 内核版本锁定 → 4` 可随时重新生成这三份产物。
+
 ## 更新脚本
 
 - 菜单内选择「检查脚本更新」，会从本仓库拉取最新版本
@@ -125,7 +169,7 @@ vless-watchdog.service              看门狗服务
 
 ## 本仓库的改动
 
-上游项目：[Zyx0rx/vless-all-in-one](https://github.com/Zyx0rx/vless-all-in-one)，本仓库为个人镜像副本，同步至 **v3.5.4**。
+上游项目：[Zyx0rx/vless-all-in-one](https://github.com/Zyx0rx/vless-all-in-one)，本仓库为个人镜像副本，同步至 **v3.5.5**。
 
 相对上游快照的调整：
 
@@ -135,6 +179,10 @@ vless-watchdog.service              看门狗服务
 - **v3.5.4 新增**：安装/升级内核后打印 REALITY 客户端兼容性提示，并写出 `reality-client-compat.txt`
 - **v3.5.4 调整**：REALITY inbound 的 `dest` 在新内核上输出为 `target`（<24.9.30 自动回退 `dest`），`jq` 计算键构建
 - **v3.5.4 修复**：`$var` 紧跟全角标点导致变量名解析错误（5 处提示文案）
+- **v3.5.5 新增**：升级前兼容闸门（继续 / 换兼容版本 / 取消；非交互默认取消，`VAIO_ALLOW_CLIENT_BREAKING=1` 放行）
+- **v3.5.5 新增**：升级前备份内核 + 升级后 `xray -test` 自检，失败自动回滚并重启服务
+- **v3.5.5 新增**：自动生成客户端补丁（mihomo proxies 片段 / Sub-Store 脚本 / 兼容说明），菜单 2→5→4 可手动刷新
+- **v3.5.5 调整**：备份与回滚跟随 `command -v xray` 的实际路径，兼容非 `/usr/local/bin` 安装
 
 上游 v3.5.3 已包含的关键修复（一并收录）：
 
