@@ -1,6 +1,6 @@
 #!/bin/bash 
 #═══════════════════════════════════════════════════════════════════════════════
-#  多协议代理一键部署脚本 v3.5.3 [服务端]
+#  多协议代理一键部署脚本 v3.5.4 [服务端]
 #  
 #  架构升级:
 #    • Xray 核心: 处理 TCP/TLS 协议 (VLESS/VMess/Trojan/SOCKS/SS2022)
@@ -23,13 +23,19 @@ if [[ -z "${BASH_VERSION:-}" || "${BASH_VERSINFO[0]:-0}" -lt 4 ]]; then
     exit 1
 fi
 
-readonly VERSION="3.5.3"
+readonly VERSION="3.5.4"
 readonly AUTHOR="ReiGao"
 readonly REPO_URL="https://github.com/ReiGao/vless-all-in-one"
 readonly SCRIPT_REPO="ReiGao/vless-all-in-one"
 readonly SCRIPT_RAW_URL="https://raw.githubusercontent.com/ReiGao/vless-all-in-one/main/vless-server.sh"
 readonly CFG="/etc/vless-reality"
 readonly ACME_DEFAULT_EMAIL="acme@vaio.com"
+
+# Xray 内核版本锁定文件：写入版本号（如 25.6.8）后，install_xray 默认安装该版本，
+# 避免“更新内核”把 REALITY 服务端升到会强制客户端发送 MLKEM 的新版本。
+readonly XRAY_PIN_FILE="$CFG/xray.pin"
+# REALITY 双向兼容版本（纯 X25519 与 X25519MLKEM768 客户端都能握手）
+readonly XRAY_PIN_RECOMMENDED="25.6.8"
 
 # curl 超时常量
 readonly CURL_TIMEOUT_FAST=5
@@ -3851,6 +3857,7 @@ add_xray_inbound_v2() {
                     --arg private_key "$private_key" \
                     --arg short_id "$short_id" \
                     --arg dest "$reality_dest" \
+                    --arg dest_key "$(_reality_dest_key)" \
                     --arg listen_addr "$listen_addr" \
                     --arg tag "$inbound_tag" \
                     --argjson fallbacks "$fallbacks" \
@@ -3868,7 +3875,7 @@ add_xray_inbound_v2() {
                         security: "reality",
                         realitySettings: {
                             show: false,
-                            dest: $dest,
+                            ($dest_key): $dest,
                             xver: 0,
                             serverNames: [$sni],
                             privateKey: $private_key,
@@ -4020,6 +4027,7 @@ add_xray_inbound_v2() {
                 --arg private_key "$private_key" \
                 --arg short_id "$short_id" \
                 --arg dest "$reality_dest" \
+                --arg dest_key "$(_reality_dest_key)" \
                 --arg listen_addr "$listen_addr" \
                 --arg tag "$inbound_tag" \
             '{
@@ -4033,7 +4041,7 @@ add_xray_inbound_v2() {
                     security: "reality",
                     realitySettings: {
                         show: false,
-                        dest: $dest,
+                        ($dest_key): $dest,
                         xver: 0,
                         serverNames: [$sni],
                         privateKey: $private_key,
@@ -7012,7 +7020,7 @@ ask_cert_config() {
         local existing_domain=$(cat "$CFG/cert_domain")
         local issuer=$(openssl x509 -in "$CFG/certs/server.crt" -noout -issuer 2>/dev/null)
         if [[ "$issuer" == *"Let's Encrypt"* ]] || [[ "$issuer" == *"R3"* ]] || [[ "$issuer" == *"R10"* ]] || [[ "$issuer" == *"R11"* ]]; then
-            _ok "检测到现有 ACME 证书: $existing_domain，自动复用" >&2
+            _ok "检测到现有 ACME 证书: ${existing_domain}，自动复用" >&2
             echo "$existing_domain"
             return 0
         fi
@@ -7961,11 +7969,132 @@ _install_binary() {
     return 0
 }
 
+#═══════════════════════════════════════════════════════════════════════════════
+#  Xray 内核版本锁定 / REALITY 客户端兼容性
+#═══════════════════════════════════════════════════════════════════════════════
+# 背景：Xray >= 26 的 REALITY 服务端要求客户端 ClientHello 携带 X25519MLKEM768
+# 密钥共享（xtls/reality 里的硬检查），只发纯 X25519 的客户端会认证失败。
+# 该开关无法通过 vless:// 链接表达（那是 mihomo 的私有扩展），因此这里提供：
+#   1) 版本锁定：把内核固定到双向兼容版本，保证老客户端可用；
+#   2) 安装后提示：告诉使用者客户端需要怎么配。
+
+_xray_pin_get() {
+    [[ -f "$XRAY_PIN_FILE" ]] || return 0
+    head -n1 "$XRAY_PIN_FILE" 2>/dev/null | tr -d '[:space:]'
+}
+
+_xray_pin_set() {
+    local ver="$1"
+    if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        _err "版本号格式无效: ${ver}（应形如 25.6.8）"
+        return 1
+    fi
+    mkdir -p "$CFG"
+    printf '%s\n' "$ver" >"$XRAY_PIN_FILE"
+    _ok "已锁定 Xray 内核版本: v$ver"
+    _info "锁定文件: ${XRAY_PIN_FILE}（删除该文件或菜单选“解除锁定”即可恢复最新版）"
+    return 0
+}
+
+_xray_pin_clear() {
+    if [[ -f "$XRAY_PIN_FILE" ]]; then
+        rm -f "$XRAY_PIN_FILE"
+        _ok "已解除 Xray 内核版本锁定"
+    else
+        _info "当前没有版本锁定"
+    fi
+    return 0
+}
+
+# 输出已安装的 xray 版本号（如 26.3.27），未安装时输出空
+_xray_installed_version() {
+    command -v xray >/dev/null 2>&1 || return 0
+    xray version 2>/dev/null | head -n1 | awk '{print $2}'
+}
+
+# 输出主版本号（如 26），无法解析时输出空
+_xray_major() {
+    local v major
+    v=$(_xray_installed_version)
+    major="${v%%.*}"
+    [[ "$major" =~ ^[0-9]+$ ]] && printf '%s' "$major"
+    return 0
+}
+
+# 当前服务端是否处于“REALITY 强制 MLKEM”区间（Xray >= 26）
+_reality_requires_mlkem() {
+    local major
+    major=$(_xray_major)
+    [[ -n "$major" ]] && (( major >= 26 ))
+}
+
+# REALITY 的 dest/target 字段名：Xray >= 24.9.30 用 target，更早版本只认 dest
+_reality_dest_key() {
+    local v major minor
+    v=$(_xray_installed_version)
+    major="${v%%.*}"
+    minor=$(printf '%s' "$v" | cut -d. -f2)
+    if [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ ]]; then
+        if (( major > 24 || (major == 24 && minor >= 9) )); then
+            printf 'target'
+            return 0
+        fi
+    fi
+    printf 'dest'
+    return 0
+}
+
+# 安装/升级内核后打印 REALITY 客户端兼容性提示，并落盘一份说明
+_reality_client_notice() {
+    local ver note
+    ver=$(_xray_installed_version)
+    note="$CFG/reality-client-compat.txt"
+    [[ -d "$CFG" ]] || mkdir -p "$CFG" 2>/dev/null
+
+    if _reality_requires_mlkem; then
+        _warn "Xray v$ver 的 REALITY 服务端要求客户端发送 X25519MLKEM768 密钥共享"
+        _warn "  mihomo / Clash Verge / ClashX Meta：reality-opts 需加 support-x25519mlkem768: true"
+        _warn "  Surge / Shadowrocket / sing-box / Xray 客户端：新版默认支持，无需改动"
+        _warn "  需要兼容老客户端时：菜单「核心版本管理」→ 锁定内核到 v$XRAY_PIN_RECOMMENDED"
+        {
+            echo "# REALITY 客户端兼容性说明（服务端 Xray v${ver}）"
+            echo "# 该版本服务端要求 ClientHello 携带 X25519MLKEM768，只发纯 X25519 的客户端会认证失败。"
+            echo "#"
+            echo "# mihomo 系列（Clash Verge / ClashX Meta / FlClash ...）节点需补："
+            echo "#   - type: vless"
+            echo "#     ..."
+            echo "#     reality-opts:"
+            echo "#       public-key: <pbk>"
+            echo "#       short-id: <sid>"
+            echo "#       support-x25519mlkem768: true"
+            echo "#"
+            echo "# 或把服务端内核锁定到 v${XRAY_PIN_RECOMMENDED}（菜单 2 → 5），新旧客户端都能连。"
+        } >"$note" 2>/dev/null
+        _info "兼容性说明已写入: $note"
+    else
+        rm -f "$note" 2>/dev/null
+    fi
+    return 0
+}
+
 install_xray() {
     local channel="${1:-stable}"
     local force="${2:-false}"
     local version_override="${3:-}"
     local xarch=$(_map_arch "64:arm64-v8a:arm32-v7a") || { _err "不支持的架构"; return 1; }
+
+    # 版本锁定优先于“最新版”：未显式指定版本时使用锁定版本
+    local pinned
+    pinned=$(_xray_pin_get)
+    if [[ -n "$pinned" ]]; then
+        if [[ -n "$version_override" && "$version_override" != "$pinned" ]]; then
+            _warn "内核版本已锁定为 v${pinned}，本次显式安装 v${version_override}（锁定设置未变更）"
+        elif [[ -z "$version_override" ]]; then
+            version_override="$pinned"
+            _info "内核版本锁定生效: v$pinned"
+        fi
+    fi
+
     # Alpine 需要安装 gcompat 兼容层来运行 glibc 编译的二进制
     if [[ "$DISTRO" == "alpine" ]]; then
         apk add --no-cache gcompat libc6-compat &>/dev/null
@@ -7973,7 +8102,10 @@ install_xray() {
     _install_binary "xray" "XTLS/Xray-core" \
         'https://github.com/XTLS/Xray-core/releases/download/v$version/Xray-linux-${xarch}.zip' \
         'unzip -oq "$tmp/pkg" -d "$tmp/" && install -m 755 "$tmp/xray" /usr/local/bin/xray && mkdir -p /usr/local/share/xray && cp "$tmp"/*.dat /usr/local/share/xray/ 2>/dev/null; fix_selinux_context' \
-        "$channel" "$force" "$version_override"
+        "$channel" "$force" "$version_override" || return 1
+
+    _reality_client_notice
+    return 0
 }
 
 #═══════════════════════════════════════════════════════════════════════════════
@@ -8941,6 +9073,51 @@ _update_core_with_channel_select() {
     esac
 }
 
+update_xray_pin_menu() {
+    local choice ver
+    while true; do
+        _header
+        echo -e "  ${W}Xray 内核版本锁定${NC}"
+        _line
+        local installed pin
+        installed=$(_xray_installed_version)
+        pin=$(_xray_pin_get)
+        echo -e "  当前已安装: ${C}${installed:-未安装}${NC}"
+        echo -e "  锁定版本  : ${C}${pin:-未锁定}${NC}"
+        _line
+        echo -e "  ${D}Xray >= 26 的 REALITY 服务端要求客户端发送 X25519MLKEM768，"
+        echo -e "  未开启该特性的 mihomo 客户端会认证失败（REALITY authentication failed）。"
+        echo -e "  锁定到 v${XRAY_PIN_RECOMMENDED} 可同时兼容新旧客户端。${NC}"
+        _line
+        _item "1" "锁定到 v${XRAY_PIN_RECOMMENDED} (双向兼容，推荐)"
+        _item "2" "锁定到指定版本"
+        _item "3" "解除锁定 (恢复安装最新版)"
+        _item "0" "返回"
+        _line
+        read -rp "  请选择: " choice
+        case "$choice" in
+            1)
+                _xray_pin_set "$XRAY_PIN_RECOMMENDED"
+                _info "如需立即生效，请执行「更新 Xray」或重启 vless-reality 服务"
+                _pause
+                ;;
+            2)
+                read -rp "  输入 Xray 版本号 (如 25.6.8): " ver
+                if [[ -n "$ver" ]]; then
+                    _xray_pin_set "$ver" && _info "如需立即生效，请执行「更新 Xray」"
+                fi
+                _pause
+                ;;
+            3)
+                _xray_pin_clear
+                _pause
+                ;;
+            0) break ;;
+            *) _err "无效选择"; _pause ;;
+        esac
+    done
+}
+
 update_core_menu() {
     while true; do
         _header
@@ -8956,10 +9133,15 @@ update_core_menu() {
         check_cmd sing-box || singbox_label="安装 Sing-box"
         check_cmd snell-server-v5 || snellv5_label="安装 Snell v5"
         
+        local xray_pin; xray_pin=$(_xray_pin_get)
+        local pin_label="锁定 Xray 内核版本"
+        [[ -n "$xray_pin" ]] && pin_label="内核版本锁定 (当前 v$xray_pin)"
+
         _item "1" "$xray_label"
         _item "2" "$singbox_label"
         _item "3" "$snellv5_label"
         _item "4" "重新获取版本"
+        _item "5" "$pin_label"
         _item "0" "返回"
         _line
         
@@ -8969,6 +9151,7 @@ update_core_menu() {
             2) _update_core_with_channel_select "Sing-box" "SagerNet/sing-box" "sing-box" "vless-singbox" "install_singbox" ;;
             3) _update_core_with_channel_select "Snell v5" "surge-networks/snell" "snell-server-v5" "vless-snell-v5" "install_snell_v5" ;;
             4) _refresh_core_versions_now ;;
+            5) update_xray_pin_menu ;;
             0) break ;;
             *) _err "无效选择" ;;
         esac
@@ -10261,6 +10444,7 @@ gen_server_config() {
     _save_join_info "vless" "REALITY|%s|$port|$uuid|$pubkey|$sid|$sni" \
         "gen_vless_link %s $port $uuid $pubkey $sid $sni"
     echo "server" > "$CFG/role"
+    _reality_client_notice
 }
 
 # VLESS+Encryption (纯 TCP，无 Reality) 服务端配置
@@ -10289,6 +10473,7 @@ gen_vless_xhttp_server_config() {
     _save_join_info "vless-xhttp" "REALITY-XHTTP|%s|$port|$uuid|$pubkey|$sid|$sni|$path" \
         "gen_vless_xhttp_link %s $port $uuid $pubkey $sid $sni $path"
     echo "server" > "$CFG/role"
+    _reality_client_notice
 }
 
 # Hysteria2 服务端配置
@@ -19160,7 +19345,7 @@ do_install_server() {
             echo -e "  ${Y}它们不能同时作为主协议运行${NC}"
             echo ""
             echo -e "  ${W}选项：${NC}"
-            echo -e "  1) 卸载 $existing_master_name，安装 $(get_protocol_name $protocol)"
+            echo -e "  1) 卸载 ${existing_master_name}，安装 $(get_protocol_name $protocol)"
             echo -e "  2) 使用其他端口安装 $(get_protocol_name $protocol) (非标准端口)"
             echo -e "  3) 取消安装"
             echo ""
@@ -19677,7 +19862,7 @@ do_install_server() {
             if db_exists "xray" "vless-ws"; then
                 local used_path=$(db_get_field "xray" "vless-ws" "path")
                 if [[ -n "$used_path" && "$used_path" == "$path" ]]; then
-                    _warn "该 Path 已被 vless-ws 使用：$used_path（回落会冲突），建议换一个"
+                    _warn "该 Path 已被 vless-ws 使用：${used_path}（回落会冲突），建议换一个"
                 fi
             fi
 

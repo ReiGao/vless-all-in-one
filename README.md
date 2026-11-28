@@ -1,6 +1,6 @@
 # vless-all-in-one
 
-[![Version](https://img.shields.io/badge/version-v3.5.3-blue)](https://github.com/ReiGao/vless-all-in-one/commits/main)
+[![Version](https://img.shields.io/badge/version-v3.5.4-blue)](https://github.com/ReiGao/vless-all-in-one/commits/main)
 [![Platform](https://img.shields.io/badge/platform-Debian%20%7C%20Ubuntu%20%7C%20CentOS%20%7C%20Alpine-lightgrey)](#系统要求)
 
 多协议代理服务端一键部署与管理脚本。菜单式操作，支持 15 种协议共存、多用户管理、流量统计、订阅服务、回落分流，协议实现版本安装时自动从各官方渠道获取最新版。
@@ -64,6 +64,35 @@ wget -O vless-server.sh https://raw.githubusercontent.com/ReiGao/vless-all-in-on
 | 12 | 检查脚本更新 |
 | 13 | 完全卸载 |
 
+## REALITY 客户端兼容性（内核版本锁定）
+
+Xray **≥ 26** 的 REALITY 服务端会在握手阶段检查 ClientHello 是否携带
+`X25519MLKEM768` 密钥共享；只发纯 X25519 的客户端会被判定为非授权流量、
+回落到落地站，客户端侧表现为 `REALITY authentication failed`。
+
+这个开关无法写进 `vless://` 分享链接（它属于 mihomo 的私有扩展），因此：
+
+- **mihomo 系客户端**（Clash Verge / ClashX Meta / FlClash …）
+  节点需要补一行：`reality-opts.support-x25519mlkem768: true`
+- **Surge / Shadowrocket / sing-box / Xray 客户端**：新版已默认携带，无需改动
+- **需要兼容老客户端时**：把服务端内核锁定到 **v25.6.8**
+
+菜单路径：`2 核心版本管理` → `5 内核版本锁定`，可选「锁定到 v25.6.8」「锁定到指定版本」「解除锁定」。
+
+锁定后版本号写入 `/etc/vless-reality/xray.pin`，此后 `install_xray`
+（包括菜单里的「更新 Xray」）都会优先安装锁定版本，避免一次误升级把老客户端全部打掉。
+
+内核版本实测对照：
+
+| 服务端 | 纯 X25519 客户端 | 携带 MLKEM 的客户端 |
+|---|---|---|
+| 25.3.6 | ✅ 可用 | ❌ 认证失败 |
+| **25.6.8** | ✅ 可用 | ✅ 可用 |
+| 26.x | ❌ 认证失败 | ✅ 可用 |
+
+安装/升级内核后，脚本会在终端提示兼容性说明，并写出
+`/etc/vless-reality/reality-client-compat.txt`，可直接发给客户端用户。
+
 ## 更新脚本
 
 - 菜单内选择「检查脚本更新」，会从本仓库拉取最新版本
@@ -96,12 +125,16 @@ vless-watchdog.service              看门狗服务
 
 ## 本仓库的改动
 
-上游项目：[Zyx0rx/vless-all-in-one](https://github.com/Zyx0rx/vless-all-in-one)，本仓库为个人镜像副本，同步至 **v3.5.3**。
+上游项目：[Zyx0rx/vless-all-in-one](https://github.com/Zyx0rx/vless-all-in-one)，本仓库为个人镜像副本，同步至 **v3.5.4**。
 
 相对上游快照的调整：
 
 - 脚本自更新 / 版本检查地址指向本仓库（`SCRIPT_RAW_URL` / `SCRIPT_REPO` / `REPO_URL`）
 - 文件头保留上游署名与上游地址，便于回溯
+- **v3.5.4 新增**：Xray 内核版本锁定（`XRAY_PIN_FILE` / 菜单 2→5），规避 REALITY 强制 MLKEM 导致的老客户端失效
+- **v3.5.4 新增**：安装/升级内核后打印 REALITY 客户端兼容性提示，并写出 `reality-client-compat.txt`
+- **v3.5.4 调整**：REALITY inbound 的 `dest` 在新内核上输出为 `target`（<24.9.30 自动回退 `dest`），`jq` 计算键构建
+- **v3.5.4 修复**：`$var` 紧跟全角标点导致变量名解析错误（5 处提示文案）
 
 上游 v3.5.3 已包含的关键修复（一并收录）：
 
